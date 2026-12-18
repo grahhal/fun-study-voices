@@ -14,6 +14,7 @@ Nothing about families is kept here: queued text is deleted once recorded, and c
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -31,9 +32,11 @@ from voices import (
     EN_VOICE,
     MP3_KBPS,
     azure_budget_left,
+    azure_chars,
     azure_ssml,
     clip_key,
     clip_path,
+    KOKORO_SHA256,
     plan_jobs,
     speakable,
 )
@@ -59,7 +62,10 @@ class Db:
             return json.loads(raw) if raw else None
 
     def jobs(self, limit: int) -> list[dict]:
-        return self._call("GET", f"/voice_jobs?select=id,lang,text,attempts&attempts=lt.5&order=id&limit={limit}") or []
+        # English and Arabic are fetched apart: Arabic sentences waiting for next month's Azure allowance stay at the
+        # front of their own queue and never block English ones queued after them.
+        q = "/voice_jobs?select=id,lang,text,attempts&attempts=lt.5&order=id&limit={limit}&lang=eq.{lang}"
+        return (self._call("GET", q.format(limit=limit, lang="en")) or []) + (self._call("GET", q.format(limit=limit, lang="ar")) or [])
 
     def recorded(self, paths: list[str]) -> set[str]:
         found: set[str] = set()
@@ -102,11 +108,14 @@ class Kokoro:
         if self._k is None:
             from kokoro_onnx import Kokoro as K
             MODELS.mkdir(parents=True, exist_ok=True)
-            for name in ("kokoro-v1.0.onnx", "voices-v1.0.bin"):
+            for name, digest in KOKORO_SHA256.items():
                 target = MODELS / name
-                if not target.exists():
+                if not target.exists() or sha256_of(target) != digest:
                     print(f"Downloading {name}…", flush=True)
                     urllib.request.urlretrieve(f"{KOKORO_RELEASE}/{name}", target)
+                    if sha256_of(target) != digest:
+                        target.unlink()
+                        raise RuntimeError(f"{name} does not match its known fingerprint; not used")
             self._k = K(str(MODELS / "kokoro-v1.0.onnx"), str(MODELS / "voices-v1.0.bin"))
         return self._k
 
@@ -126,6 +135,18 @@ class Kokoro:
         return bytes(enc.encode(pcm) + enc.flush())
 
 
+def sha256_of(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+class AzureQuota(Exception):
+    """Azure refused for its own quota or rate limit: try the sentence again later, not counted as a failure."""
+
+
 class Azure:
     """Arabic: Azure ar-SA-ZariyahNeural (free F0 tier: 500,000 characters a month)."""
 
@@ -141,8 +162,13 @@ class Azure:
             headers={"Ocp-Apim-Subscription-Key": self.key, "Content-Type": "application/ssml+xml",
                      "X-Microsoft-OutputFormat": AZURE_FORMAT, "User-Agent": "fun-study-voices"},
         )
-        with urllib.request.urlopen(req, timeout=60) as res:
-            return res.read()
+        try:
+            with urllib.request.urlopen(req, timeout=60) as res:
+                return res.read()
+        except urllib.error.HTTPError as err:
+            if err.code in (403, 429):
+                raise AzureQuota(str(err.code)) from err
+            raise
 
 
 # ------------------------------------------------------------------ storage
@@ -217,10 +243,13 @@ def main() -> int:
         try:
             data = kokoro.mp3(job["text"]) if job["lang"] == "en" else azure.mp3(job["text"])  # type: ignore[union-attr]
             store.put(path, data)
-            db.add_clip(path, job["lang"], "kokoro" if job["lang"] == "en" else "azure", len(clip_key(job["text"])), len(data))
+            db.add_clip(path, job["lang"], "kokoro" if job["lang"] == "en" else "azure",
+                        len(clip_key(job["text"])) if job["lang"] == "en" else azure_chars(job["text"]), len(data))
             made += 1
             if job["id"] is not None:
                 finished.append(job["id"])
+        except AzureQuota:
+            print("Azure said its allowance is used up for now; the Arabic sentence waits for the next run", flush=True)
         except Exception as err:  # keep going; the sentence is tried again next run (up to 5 times)
             failed += 1
             print(f"Could not record one {job['lang']} sentence: {type(err).__name__}", flush=True)

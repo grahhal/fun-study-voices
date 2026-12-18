@@ -52,3 +52,11 @@ def test_math_is_read_aloud_as_words_like_the_app():
 def test_math_clips_are_named_by_what_is_said():
     assert clip_path("en", "3+4=") == clip_path("en", "3 plus 4 equals")
     assert clip_path("en", "Cow") == f"{VOICE_VERSION}/en/{clip_name('Cow')}.mp3"
+
+
+def test_azure_budget_counts_the_spoken_words():
+    from voices import azure_chars, plan_jobs
+    job = {"id": 1, "lang": "ar", "text": "1+1=2"}
+    assert azure_chars("1+1=2") > len("1+1=2")
+    _done, now, later = plan_jobs([job], set(), azure_chars("1+1=2") - 1)
+    assert now == [] and later == [job]

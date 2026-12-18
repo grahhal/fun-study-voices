@@ -71,6 +71,18 @@ def azure_ssml(text: str) -> str:
     )
 
 
+def azure_chars(text: str) -> int:
+    """Characters Azure counts for this sentence: the words actually sent (math signs read as words), not the raw text."""
+    return len(speakable(text, "ar"))
+
+
+# SHA-256 of the English voice files from the Kokoro release, checked before they are used (also when cached).
+KOKORO_SHA256 = {
+    "kokoro-v1.0.onnx": "7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5",
+    "voices-v1.0.bin": "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d",
+}
+
+
 def azure_budget_left(used_this_month: int, monthly_limit: int, safety: float = 0.98) -> int:
     """Characters Azure may still record this month (kept just under the free limit)."""
     return max(0, int(monthly_limit * safety) - used_this_month)
@@ -86,7 +98,7 @@ def plan_jobs(jobs: list[dict], recorded: set[str], azure_left: int) -> tuple[li
         if path in recorded:
             done.append(job)
         elif job["lang"] == "ar":
-            chars = len(clip_key(job["text"]))
+            chars = azure_chars(job["text"])
             if chars <= budget:
                 budget -= chars
                 now.append(job)
